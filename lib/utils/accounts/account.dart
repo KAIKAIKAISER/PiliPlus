@@ -1,3 +1,5 @@
+import 'dart:async' show unawaited;
+
 import 'package:PiliPlus/common/constants.dart';
 import 'package:PiliPlus/http/init.dart';
 import 'package:PiliPlus/models/common/account_type.dart';
@@ -134,6 +136,11 @@ class LoginAccount extends Account {
   ]) : type = type ?? {} {
     if (buvid != null) _buvid = buvid;
     cookieJar.setBuvid3();
+    unawaited(
+      cookieJar.ensureSpiBuvid().then((updated) {
+        if (updated) return onChange();
+      }),
+    );
   }
 
   factory LoginAccount.fromJson(Map json) => LoginAccount(
@@ -268,6 +275,49 @@ extension BiliCookieJar on DefaultCookieJar {
     })['/']!['buvid3'] ??= SerializableCookie(
       Cookie('buvid3', IdUtils.genBuvid3())..setBiliDomain(),
     );
+  }
+
+  Future<bool> ensureSpiBuvid() async {
+    final cookies = domainCookies['bilibili.com']?['/'];
+    if (cookies != null &&
+        (cookies['buvid3']?.cookie.value.isNotEmpty ?? false) &&
+        (cookies['buvid4']?.cookie.value.isNotEmpty ?? false) &&
+        (cookies['b_nut']?.cookie.value.isNotEmpty ?? false)) {
+      return false;
+    }
+    try {
+      final res = await Request().get(
+        '/x/frontend/finger/spi',
+        options: Options(extra: const {'account': NoAccount()}),
+      );
+      final resData = res.data;
+      if (resData is Map && resData['code'] == 0) {
+        final data = resData['data'];
+        final b3 = data['b_3'] as String?;
+        final b4 = data['b_4'] as String?;
+        final bnut = (DateTime.now().millisecondsSinceEpoch ~/ 1000).toString();
+        final target = (domainCookies['bilibili.com'] ??= {
+          '/': {},
+        })['/']!;
+        if (b3 != null && b3.isNotEmpty) {
+          target['buvid3'] = SerializableCookie(
+            Cookie('buvid3', b3)..setBiliDomain(),
+          );
+        }
+        if (b4 != null && b4.isNotEmpty) {
+          target['buvid4'] = SerializableCookie(
+            Cookie('buvid4', b4)..setBiliDomain(),
+          );
+        }
+        target['b_nut'] ??= SerializableCookie(
+          Cookie('b_nut', bnut)..setBiliDomain(),
+        );
+        return true;
+      }
+    } catch (_) {
+      setBuvid3();
+    }
+    return false;
   }
 
   static DefaultCookieJar fromJson(Map json) =>

@@ -248,6 +248,7 @@ abstract final class VideoHttp {
     String? language,
     bool voiceBalance = false,
     bool fallback = false,
+    bool wbiRetried = false,
   }) async {
     final dmImgStr = Utils.base64EncodeRandomString(16, 64);
     final dmCoverImgStr = Utils.base64EncodeRandomString(32, 128);
@@ -286,6 +287,16 @@ abstract final class VideoHttp {
       final res = await Request().get(
         fallback ? videoType.fallbackApi : videoType.api,
         queryParameters: params,
+        options: Options(
+          headers: {
+            'user-agent': BrowserUa.pc,
+            'origin': HttpString.baseUrl,
+            'referer': bvid != null
+                ? '${HttpString.baseUrl}/video/$bvid/'
+                : HttpString.baseUrl,
+          },
+          extra: const {'webOnly': true},
+        ),
       );
 
       if (res.data['code'] == 0) {
@@ -356,6 +367,35 @@ abstract final class VideoHttp {
           voiceBalance: voiceBalance,
           fallback: fallback,
         );
+      }
+      if (res.data['code'] == -352 && !wbiRetried) {
+        await WbiSign.invalidate();
+        return await videoUrl(
+          avid: avid,
+          bvid: bvid,
+          cid: cid,
+          qn: qn,
+          epid: epid,
+          seasonId: seasonId,
+          tryLook: tryLook,
+          videoType: videoType,
+          language: language,
+          voiceBalance: voiceBalance,
+          fallback: fallback,
+          wbiRetried: true,
+        );
+      }
+      if (videoType == .ugc && Accounts.get(AccountType.video).isLogin) {
+        final objId = avid ?? (bvid != null ? IdUtils.bv2av(bvid) : null);
+        if (objId != null && Accounts.get(AccountType.video).accessKey != null) {
+          final tvRes = await tvPlayUrl(
+            cid: cid,
+            objectId: objId,
+            playurlType: 1,
+            qn: qn,
+          );
+          if (tvRes is Success) return tvRes;
+        }
       }
       return Error(_parseVideoErr(res.data['code'], res.data['message']));
     } catch (e, s) {

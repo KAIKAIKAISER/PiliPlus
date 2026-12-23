@@ -12,9 +12,14 @@ sealed class DataSource {
 }
 
 class NetworkSource extends DataSource {
+  final List<String> videoFallbackUrls;
+  final List<String> audioFallbackUrls;
+
   NetworkSource({
     required super.videoSource,
     required super.audioSource,
+    this.videoFallbackUrls = const [],
+    this.audioFallbackUrls = const [],
   });
 }
 

@@ -63,6 +63,9 @@ class Request {
     if (account.activated) return;
     account.activated = true;
     try {
+      if (await account.cookieJar.ensureSpiBuvid()) {
+        await account.onChange();
+      }
       // final html = await Request().get(Api.dynamicSpmPrefix,
       //     options: Options(extra: {'account': account}));
       // final String spmPrefix = _spmPrefixExp.firstMatch(html.data)!.group(1)!;

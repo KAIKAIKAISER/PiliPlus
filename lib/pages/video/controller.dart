@@ -52,6 +52,7 @@ import 'package:PiliPlus/plugin/pl_player/models/heart_beat_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
 import 'package:PiliPlus/services/download/download_service.dart';
 import 'package:PiliPlus/utils/accounts.dart';
+import 'package:PiliPlus/utils/accounts/account.dart';
 import 'package:PiliPlus/utils/connectivity_utils.dart';
 import 'package:PiliPlus/utils/extension/nested_scroll_ext.dart';
 import 'package:PiliPlus/utils/extension/num_ext.dart';
@@ -65,6 +66,7 @@ import 'package:PiliPlus/utils/subtitle_utils.dart';
 import 'package:PiliPlus/utils/theme_utils.dart';
 import 'package:PiliPlus/utils/utils.dart';
 import 'package:PiliPlus/utils/video_utils.dart';
+import 'package:PiliPlus/utils/wbi_sign.dart';
 import 'package:collection/collection.dart';
 import 'package:dio/dio.dart' show Options;
 import 'package:extended_nested_scroll_view/extended_nested_scroll_view.dart'
@@ -138,6 +140,8 @@ class VideoDetailController extends GetxController
   late VideoItem firstVideo;
   String? videoUrl;
   String? audioUrl;
+  List<String> videoUrls = const [];
+  List<String> audioUrls = const [];
   Duration? defaultST;
   Duration? playedTime;
   String playedTimePos(bool hasParams) {
@@ -704,7 +708,8 @@ class VideoDetailController extends GetxController
       ..buffered.value = 0;
 
     firstVideo = findVideoByQa(currentVideoQa.code, setCodecs: true);
-    videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
+    videoUrls = VideoUtils.getCdnUrls(firstVideo.playUrls);
+    videoUrl = videoUrls.first;
 
     /// 根据currentAudioQa 重新设置audioUrl
     if (currentAudioQa != null) {
@@ -712,7 +717,8 @@ class VideoDetailController extends GetxController
         (i) => i.id == currentAudioQa!.code,
         orElse: () => data.dash!.audio!.first,
       );
-      audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
+      audioUrls = VideoUtils.getCdnUrls(firstAudio.playUrls, isAudio: true);
+      audioUrl = audioUrls.first;
     }
 
     playerInit();
@@ -749,7 +755,14 @@ class VideoDetailController extends GetxController
           : NetworkSource(
               videoSource: videoUrl!,
               audioSource: audioUrl,
+              videoFallbackUrls: videoUrls.length > 1
+                  ? videoUrls.sublist(1)
+                  : const [],
+              audioFallbackUrls: audioUrls.length > 1
+                  ? audioUrls.sublist(1)
+                  : const [],
             ),
+      refetchDataSource: _refetchFreshSource,
       seekTo: seek,
       duration: data.timeLength == null
           ? null
@@ -805,6 +818,93 @@ class VideoDetailController extends GetxController
     }
     currLang.value = language;
     queryVideoUrl(fromReset: true);
+  }
+
+  Future<NetworkSource?> _refetchFreshSource() async {
+    if (isClosed || isFileSource) return null;
+    await WbiSign.invalidate();
+    await Accounts.get(AccountType.video).cookieJar.ensureSpiBuvid();
+
+    final targetQn = currentVideoQa.value?.code ?? VideoQuality.hdrVivid.code;
+    if (isUgc && Accounts.get(AccountType.video).accessKey != null) {
+      final tvRes = await VideoHttp.tvPlayUrl(
+        cid: cid.value,
+        objectId: aid,
+        playurlType: 1,
+        qn: currentVideoQa.value?.code ?? 80,
+      );
+      if (tvRes case Success(:final response)) {
+        if (response.durl case final durl? when durl.isNotEmpty) {
+          if (durl.length > 1) {
+            final sb = StringBuffer('edl://!no_chapters;');
+            for (final i in durl) {
+              final video = VideoUtils.getCdnUrl(i.playUrls);
+              sb.write('%${video.length}%$video,length=${i.length! / 1000};');
+            }
+            return NetworkSource(videoSource: sb.toString(), audioSource: '');
+          }
+          final urls = VideoUtils.getCdnUrls(durl.single.playUrls);
+          if (urls.isNotEmpty) {
+            return NetworkSource(
+              videoSource: urls.first,
+              audioSource: '',
+              videoFallbackUrls: urls.length > 1 ? urls.sublist(1) : const [],
+            );
+          }
+        }
+      }
+    }
+
+    final res = await _getVideoUrl(targetQn);
+    if (res case Success(:final response)) {
+      if (response.dash case final dash?) {
+        final vList = dash.video;
+        if (vList != null && vList.isNotEmpty) {
+          final targetVideo = VideoUtils.findTargetVideo(
+            vList,
+            plPlayerController.cacheVideoQa ?? targetQn,
+            response.acceptQuality,
+            response.supportFormats!,
+            preferCodecs,
+          ).$4;
+          final vUrls = VideoUtils.getCdnUrls(targetVideo.playUrls);
+          List<String> aUrls = const [];
+          if (dash.audio case final aList? when aList.isNotEmpty) {
+            final targetAudio = VideoUtils.findTargetAudio(
+              aList,
+              plPlayerController.cacheAudioQa,
+            );
+            aUrls = VideoUtils.getCdnUrls(targetAudio.playUrls, isAudio: true);
+          }
+          if (vUrls.isNotEmpty) {
+            return NetworkSource(
+              videoSource: vUrls.first,
+              audioSource: aUrls.isEmpty ? '' : aUrls.first,
+              videoFallbackUrls: vUrls.length > 1 ? vUrls.sublist(1) : const [],
+              audioFallbackUrls: aUrls.length > 1 ? aUrls.sublist(1) : const [],
+            );
+          }
+        }
+      } else if (response.durl case final durl? when durl.isNotEmpty) {
+        if (durl.length > 1) {
+          final sb = StringBuffer('edl://!no_chapters;');
+          for (final i in durl) {
+            final video = VideoUtils.getCdnUrl(i.playUrls);
+            sb.write('%${video.length}%$video,length=${i.length! / 1000};');
+          }
+          return NetworkSource(videoSource: sb.toString(), audioSource: '');
+        }
+        final urls = VideoUtils.getCdnUrls(durl.single.playUrls);
+        if (urls.isNotEmpty) {
+          return NetworkSource(
+            videoSource: urls.first,
+            audioSource: '',
+            videoFallbackUrls: urls.length > 1 ? urls.sublist(1) : const [],
+          );
+        }
+      }
+    }
+    return null;
   }
 
   Future<LoadingState<PlayUrlModel>> _getVideoUrl(int quality) {
@@ -916,11 +1016,14 @@ class VideoDetailController extends GetxController
               sb.write('%${video.length}%$video,length=${i.length! / 1000};');
             }
             videoUrl = sb.toString();
+            videoUrls = [videoUrl!];
           } else {
-            videoUrl = VideoUtils.getCdnUrl(durl.single.playUrls);
+            videoUrls = VideoUtils.getCdnUrls(durl.single.playUrls);
+            videoUrl = videoUrls.first;
           }
 
           audioUrl = '';
+          audioUrls = const [];
 
           // 实际为FLV/MP4格式，但已被淘汰，这里仅做兜底处理
           final videoQuality = VideoQuality.fromFormat(
@@ -975,7 +1078,8 @@ class VideoDetailController extends GetxController
       currentDecodeFormats = targetDecode;
       currentVideoQa.value = VideoQuality.fromCode(targetQuality);
       _setVideoHeight();
-      videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
+      videoUrls = VideoUtils.getCdnUrls(firstVideo.playUrls);
+      videoUrl = videoUrls.first;
 
       AudioItem? firstAudio;
       final audioList = dash.audio;
@@ -984,10 +1088,12 @@ class VideoDetailController extends GetxController
           audioList,
           plPlayerController.cacheAudioQa,
         );
-        audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
+        audioUrls = VideoUtils.getCdnUrls(firstAudio.playUrls, isAudio: true);
+        audioUrl = audioUrls.first;
         currentAudioQa = AudioQuality.fromCode(firstAudio.id);
       } else {
         audioUrl = '';
+        audioUrls = const [];
       }
       await initPlayerIfNeeded(autoFullScreenFlag);
     } else {
@@ -1293,6 +1399,8 @@ class VideoDetailController extends GetxController
     defaultST = null;
     videoUrl = null;
     audioUrl = null;
+    videoUrls = const [];
+    audioUrls = const [];
 
     // danmaku
     savedDanmaku = null;

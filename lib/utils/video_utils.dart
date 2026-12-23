@@ -31,6 +31,79 @@ abstract final class VideoUtils {
     r'^https?://(?:(?:(?:\d{1,3}\.){3}\d{1,3}|[^/]+\.mcdn\.bilivideo\.(?:com|cn|net))(?:\:\d{1,5})?/v\d/resource)',
   );
 
+  static String _replaceCdnHost(Uri uri, String? host) {
+    if (host == null || host.isEmpty) return uri.toString();
+    return uri
+        .replace(
+          scheme: 'https',
+          host: host,
+          port: 443,
+        )
+        .toString();
+  }
+
+  static bool isAkamaiUrl(String url) =>
+      Uri.tryParse(url)?.host == CDNService.akamai.host;
+
+  /// Akamai 节点拒绝开放式 Range 请求（如 bytes=0- 或不带 Range 返回 403），
+  /// 需要让 FFmpeg 使用有界分段请求；该选项对同一条目所有轨道生效，
+  /// 因此仅在实际使用的轨道全部为 Akamai 地址时启用。
+  static bool needsAkamaiBoundedRange(
+    String videoSource,
+    String? audioSource, {
+    bool onlyAudio = false,
+  }) {
+    final useAudioOnly =
+        onlyAudio && audioSource != null && audioSource.isNotEmpty;
+    final video = useAudioOnly ? audioSource : videoSource;
+    final audio = useAudioOnly ? null : audioSource;
+    if (!isAkamaiUrl(video)) return false;
+    return audio == null || audio.isEmpty || isAkamaiUrl(audio);
+  }
+
+  static List<String> getCdnUrls(
+    Iterable<String> urls, {
+    CDNService? defaultCDNService,
+    bool isAudio = false,
+  }) {
+    final urlList = urls.where((e) => e.isNotEmpty).toList();
+    if (urlList.isEmpty) return const [];
+
+    final candidates = <String>{
+      getCdnUrl(
+        urlList,
+        defaultCDNService: defaultCDNService,
+        isAudio: isAudio,
+      ),
+      getCdnUrl(
+        urlList,
+        defaultCDNService: CDNService.backupUrl,
+        isAudio: isAudio,
+      ),
+    };
+
+    for (final url in urlList) {
+      if (!_mCdnTfRegex.hasMatch(url) &&
+          Uri.tryParse(url)?.queryParameters['os'] != 'mcdn') {
+        candidates.add(url);
+      }
+    }
+    candidates.addAll(urlList);
+
+    for (final url in urlList) {
+      final uri = Uri.tryParse(url);
+      if (uri != null &&
+          uri.path.startsWith('/upgcxcode/') &&
+          !isAkamaiUrl(url)) {
+        candidates
+          ..add(_replaceCdnHost(uri, CDNService.ali.host))
+          ..add(_replaceCdnHost(uri, CDNService.cos.host));
+      }
+    }
+
+    return candidates.where((e) => e.isNotEmpty).toList(growable: false);
+  }
+
   static String getCdnUrl(
     Iterable<String> urls, {
     CDNService? defaultCDNService,
@@ -69,7 +142,7 @@ abstract final class VideoUtils {
               (isAudio && disableAudioCDN)) {
             return url;
           }
-          return uri.replace(host: defaultCDNService.host).toString();
+          return _replaceCdnHost(uri, defaultCDNService.host);
         }
       }
 
@@ -79,7 +152,8 @@ abstract final class VideoUtils {
       }
 
       // upos-\w*-302.* & bcache & mcdn host but upgcxcode path
-      if (url.contains('/upgcxcode/')) {
+      final uri = Uri.tryParse(url);
+      if (uri != null && uri.path.startsWith('/upgcxcode/')) {
         mcdnUpgcxcode = url;
         continue;
       }
@@ -107,9 +181,10 @@ abstract final class VideoUtils {
                   host: _proxyTf,
                   queryParameters: {'url': mcdnTf},
                 ).toString()
-        : Uri.parse(mcdnUpgcxcode)
-              .replace(host: defaultCDNService.host ?? CDNService.ali.host)
-              .toString();
+        : _replaceCdnHost(
+            Uri.parse(mcdnUpgcxcode),
+            defaultCDNService.host ?? CDNService.ali.host,
+          );
   }
 
   static String getLiveCdnUrl(CodecItem e, {int index = 0}) {

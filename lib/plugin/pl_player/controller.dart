@@ -52,6 +52,7 @@ import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:PiliPlus/utils/utils.dart';
+import 'package:PiliPlus/utils/video_utils.dart';
 import 'package:archive/archive.dart' show getCrc32;
 import 'package:canvas_danmaku/canvas_danmaku.dart';
 import 'package:easy_debounce/easy_throttle.dart';
@@ -156,6 +157,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   late final tryLook = !Accounts.get(AccountType.video).isLogin && Pref.p1080;
 
   late DataSource dataSource;
+  int _fallbackIndex = 0;
+  bool _refetchTried = false;
+  Future<NetworkSource?> Function()? _refetchDataSource;
 
   Timer? _timer;
 
@@ -727,6 +731,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     Volume? volume,
     bool autoFullScreenFlag = false,
     int? rotate,
+    Future<NetworkSource?> Function()? refetchDataSource,
   }) async {
     try {
       _processing = true;
@@ -735,6 +740,10 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       this.width = width;
       this.height = height;
       this.dataSource = dataSource;
+      _fallbackIndex = 0;
+      _refetchTried = false;
+      _refetchDataSource =
+          (dataSource is NetworkSource && !isLive) ? refetchDataSource : null;
       _autoPlay = autoplay;
       // 初始化数据加载状态
       dataStatus.value = DataStatus.loading;
@@ -932,6 +941,17 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       'video-rotate': ?rotate?.toString(),
     };
 
+    if (dataSource is NetworkSource &&
+        !isLive &&
+        VideoUtils.needsAkamaiBoundedRange(
+          dataSource.videoSource,
+          dataSource.audioSource,
+          onlyAudio: onlyPlayAudio.value,
+        )) {
+      // Akamai 拒绝开放式 Range 请求，让 FFmpeg 以 4 MiB 有界分段拉流。
+      extras['stream-lavf-o'] = 'request_size=4194304';
+    }
+
     String video = dataSource.videoSource;
     if (dataSource.audioSource case final audio? when (audio.isNotEmpty)) {
       if (onlyPlayAudio.value) {
@@ -971,6 +991,78 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       return ctr.open(media, play: true);
     }
     return null;
+  }
+
+  Future<void> _tryFallbackOrRefresh() async {
+    if (_playerCount == 0 || dataSource is! NetworkSource || isLive) {
+      return;
+    }
+    final ns = dataSource as NetworkSource;
+    final videoCandidates = <String>{
+      ns.videoSource,
+      ...ns.videoFallbackUrls,
+    }.where((e) => e.isNotEmpty).toList();
+    final audioCandidates =
+        (ns.audioSource == null || ns.audioSource!.isEmpty)
+        ? const <String>[]
+        : <String>{
+            ns.audioSource!,
+            ...ns.audioFallbackUrls,
+          }.where((e) => e.isNotEmpty).toList();
+    final maxCandidates = max(videoCandidates.length, audioCandidates.length);
+    _fallbackIndex += 1;
+    if (_fallbackIndex < maxCandidates) {
+      final nextVideo = videoCandidates.isEmpty
+          ? ns.videoSource
+          : videoCandidates[min(_fallbackIndex, videoCandidates.length - 1)];
+      final nextAudio = audioCandidates.isEmpty
+          ? ns.audioSource
+          : audioCandidates[min(_fallbackIndex, audioCandidates.length - 1)];
+      dataSource = NetworkSource(
+        videoSource: nextVideo,
+        audioSource: nextAudio,
+        videoFallbackUrls: videoCandidates,
+        audioFallbackUrls: audioCandidates,
+      );
+      SmartDialog.showToast(
+        '视频链接打开失败，切换备用源重试($_fallbackIndex)',
+        displayTime: const Duration(milliseconds: 800),
+      );
+      await _createVideoController(
+        dataSource,
+        _videoPlayerController?.state.position,
+        null,
+        null,
+      );
+      await play();
+      return;
+    }
+    if (!_refetchTried && _refetchDataSource != null) {
+      _refetchTried = true;
+      SmartDialog.showToast(
+        '备用源均失败，正在重新获取视频流',
+        displayTime: const Duration(milliseconds: 800),
+      );
+      final fresh = await _refetchDataSource!();
+      if (_playerCount == 0) return;
+      if (fresh != null) {
+        _fallbackIndex = 0;
+        dataSource = fresh;
+        await _createVideoController(
+          fresh,
+          _videoPlayerController?.state.position,
+          null,
+          null,
+        );
+        await play();
+        return;
+      }
+    }
+    SmartDialog.showToast(
+      '视频链接打开失败，重试中',
+      displayTime: const Duration(milliseconds: 500),
+    );
+    await refreshPlayer();
   }
 
   // 开始播放
@@ -1141,20 +1233,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
             event.startsWith('tcp: ffurl_read returned ')) {
           EasyThrottle.throttle(
             'controllerStream.error.listen',
-            const Duration(milliseconds: 10000),
-            () => Timer(const Duration(milliseconds: 3000), () {
-              // if (kDebugMode) {
-              //   debugPrint("isBuffering.value: ${isBuffering.value}");
-              // }
-              // if (kDebugMode) {
-              //   debugPrint("_buffered.value: ${_buffered.value}");
-              // }
-              if (isBuffering.value && buffered.value == 0) {
-                SmartDialog.showToast(
-                  '视频链接打开失败，重试中',
-                  displayTime: const Duration(milliseconds: 500),
-                );
-                refreshPlayer();
+            const Duration(milliseconds: 4000),
+            () => Timer(const Duration(milliseconds: 1500), () {
+              if (_playerCount > 0 &&
+                  buffered.value == 0 &&
+                  !playerStatus.isCompleted) {
+                _tryFallbackOrRefresh();
               }
             }),
           );

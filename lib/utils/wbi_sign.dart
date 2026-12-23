@@ -6,11 +6,14 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:PiliPlus/http/api.dart';
+import 'package:PiliPlus/http/browser_ua.dart';
+import 'package:PiliPlus/http/constants.dart';
 import 'package:PiliPlus/http/init.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/utils.dart';
 import 'package:crypto/crypto.dart';
+import 'package:dio/dio.dart' show Options;
 import 'package:hive_ce/hive.dart';
 
 abstract final class WbiSign {
@@ -75,7 +78,16 @@ abstract final class WbiSign {
   }
 
   static Future<String> _getWbiKeys() async {
-    final resp = await Request().get(Api.userInfo);
+    final resp = await Request().get(
+      Api.userInfo,
+      options: Options(
+        headers: const {
+          'user-agent': BrowserUa.pc,
+          'referer': HttpString.baseUrl,
+        },
+        extra: const {'webOnly': true},
+      ),
+    );
     try {
       final wbiUrls = resp.data['data']['wbi_img'];
 
@@ -84,7 +96,15 @@ abstract final class WbiSign {
             Utils.getFileName(wbiUrls['sub_url'], fileExt: false),
       );
 
-      _localCache.put(LocalCacheKey.mixinKey, mixinKey);
+      if (mixinKey.isNotEmpty) {
+        await Future.wait([
+          _localCache.put(LocalCacheKey.mixinKey, mixinKey),
+          _localCache.put(
+            LocalCacheKey.timeStamp,
+            DateTime.now().millisecondsSinceEpoch,
+          ),
+        ]);
+      }
 
       return mixinKey;
     } catch (_) {
@@ -94,18 +114,33 @@ abstract final class WbiSign {
 
   static FutureOr<String> getWbiKeys() {
     final nowDate = DateTime.now();
-    if (DateTime.fromMillisecondsSinceEpoch(
-          _localCache.get(LocalCacheKey.timeStamp, defaultValue: 0) as int,
-        ).day ==
-        nowDate.day) {
+    final cachedDate = DateTime.fromMillisecondsSinceEpoch(
+      _localCache.get(LocalCacheKey.timeStamp, defaultValue: 0) as int,
+    );
+    if (cachedDate.year == nowDate.year &&
+        cachedDate.month == nowDate.month &&
+        cachedDate.day == nowDate.day) {
       final String? mixinKey = _localCache.get(LocalCacheKey.mixinKey);
-      if (mixinKey != null) return mixinKey;
-      return _future ??= _getWbiKeys();
-    } else {
-      return _future = _localCache
-          .put(LocalCacheKey.timeStamp, nowDate.millisecondsSinceEpoch)
-          .then((_) => _getWbiKeys());
+      if (mixinKey != null && mixinKey.isNotEmpty) return mixinKey;
     }
+    if (_future case final existing?) {
+      return existing;
+    }
+    late final Future<String> f;
+    f = _getWbiKeys().whenComplete(() {
+      if (identical(_future, f)) {
+        _future = null;
+      }
+    });
+    return _future = f;
+  }
+
+  static Future<void> invalidate() async {
+    _future = null;
+    await Future.wait([
+      _localCache.delete(LocalCacheKey.mixinKey),
+      _localCache.delete(LocalCacheKey.timeStamp),
+    ]);
   }
 
   static Future<Map<String, Object>> makSign(
